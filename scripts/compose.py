@@ -27,6 +27,8 @@ def main() -> int:
     ap.add_argument("--music", help="配乐/混音音轨路径（可选）。传入整段音轨时不再循环，直接铺到成片")
     ap.add_argument("--timeline-trim", action="store_true",
                     help="按 shots.json 的 end-start 精确裁切每段，忠实还原原片时间线（生成时长为整数时会短于/长于原片）")
+    ap.add_argument("--preview", action="store_true",
+                    help="只把已落盘镜头合成 preview.mp4：不写完成标记、不删原片、不覆盖 final.mp4，用于部分生成时先看效果")
     args = ap.parse_args()
 
     cfg = load_config()
@@ -34,9 +36,10 @@ def main() -> int:
     clips_dir = jd / "clips"
     plan = read_json(jd / "shots.json", {})
     shots = plan.get("shots", [])
-    final = jd / "final.mp4"
+    final = jd / ("preview.mp4" if args.preview else "final.mp4")
 
-    if is_done(args.job, "compose", cfg) and final.exists():
+    # 预览绝不看 compose 的 done 标记（它代表正式成片已完成）；正式合成也不被 preview 影响。
+    if not args.preview and is_done(args.job, "compose", cfg) and final.exists():
         print(f"[skip] compose 已完成：{final}")
         return 0
 
@@ -46,13 +49,20 @@ def main() -> int:
         return 2
 
     clips = []
+    present_ids = []
     for s in shots:
         p = clips_dir / f"{s['id']}.mp4"
         if p.exists() and p.stat().st_size > 0:
             clips.append(p)
+            present_ids.append(s["id"])
     if not clips:
         print("错误：clips/ 下没有可用片段，先跑 generate.py", file=sys.stderr)
         return 2
+    missing = [s["id"] for s in shots if s["id"] not in present_ids]
+    if args.preview and missing:
+        print(f"[preview] 仅含已落盘的 {len(clips)}/{len(shots)} 镜，缺 {missing}；为不完整预览，时间线非最终版。", file=sys.stderr)
+    elif missing and not args.preview:
+        print(f"[warn] 有 {len(missing)} 镜缺失（{missing}），final.mp4 将不含这些镜头：{missing}", file=sys.stderr)
 
     W = cfg.get("target_width", 1080)
     H = cfg.get("target_height", 1920)
@@ -106,8 +116,9 @@ def main() -> int:
             "-pix_fmt", "yuv420p", "-c:a", "aac", str(final)]
     run(cmd, cwd=jd)
 
-    # 下载即删：清理原片与中间归一化文件
-    if not cfg.get("keep_source", False):
+    # 归一化中间文件一律清理；原片只在正式合成且 keep_source=false 时删。
+    # 预览保留原片，因为后续还要用它续跑/重合成。
+    if not args.preview and not cfg.get("keep_source", False):
         src = jd / "source.mp4"
         if src.exists():
             src.unlink()
@@ -118,8 +129,12 @@ def main() -> int:
         except OSError:
             pass
 
-    mark_done(args.job, "compose", f"final={final.name}", cfg)
-    print(f"\n[done] 成片：{final}")
+    if args.preview:
+        # 预览不写 compose 的 done 标记，否则充值续跑后正式合成会被跳过。
+        print(f"\n[preview] 预览片（不完整，非最终版）：{final}")
+    else:
+        mark_done(args.job, "compose", f"final={final.name}", cfg)
+        print(f"\n[done] 成片：{final}")
     return 0
 
 

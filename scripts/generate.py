@@ -11,9 +11,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _common import (dump_json, is_done, job_dir, load_config, mark_done,
-                     read_json)
+                     read_json, resolve_pt_video)
 from media_backend import (DOWNLOAD_FAILED, OK, STATUS_UNKNOWN, TASK_FAILED,
-                           get_backend)
+                           QUOTA_FAILED, get_backend)
 
 
 def main() -> int:
@@ -21,6 +21,8 @@ def main() -> int:
     ap.add_argument("--job", required=True)
     ap.add_argument("--only", help="只生成指定镜头，如 shot_003 或 1,3,5")
     ap.add_argument("--dry-run", action="store_true", help="只打印计划不执行（不提交、不花钱）")
+    ap.add_argument("--estimate", action="store_true",
+                    help="按内置单价表汇总本批预估总价并提示核对余额（不提交、不花钱；PT 无余额查询接口，不能自动判断够不够）")
     ap.add_argument("--backend", default="kit", help="媒体后端：kit（当前）；可扩展其它实现")
     args = ap.parse_args()
 
@@ -56,7 +58,44 @@ def main() -> int:
         print("[dry-run] 实际提交请去掉 --dry-run")
         return 0
 
+    if args.estimate:
+        # 只做本地估价：单价表在 kit 的 pt_video.py，PT 目前无余额查询接口，
+        # 因此只能汇总「预计要花多少」，够不够由用户对照 PT 余额判断；不硬拒、不阻断。
+        total, priced, unknown = 0.0, 0, []
+        price_fn = None
+        pt = resolve_pt_video(cfg)
+        if pt:
+            try:
+                import importlib.util
+                spec = importlib.util.spec_from_file_location("_pt_price", str(pt))
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                price_fn = getattr(mod, "estimate_cost", None)
+            except Exception:
+                price_fn = None
+        rows = []
+        for s in shots:
+            model = s.get("model", cfg.get("default_model"))
+            dur = int(s["duration"])
+            res = s.get("resolution", cfg.get("default_resolution", "720p"))
+            c = price_fn(model, dur, res) if price_fn else None
+            if c is None:
+                unknown.append(s["id"])
+                rows.append(f"  - {s['id']}  {model}  {dur}s  ${'?'}（单价未知）")
+            else:
+                total += float(c)
+                priced += 1
+                rows.append(f"  - {s['id']}  {model}  {dur}s  ${c}")
+        print("[estimate] 本批预估总价（按 PT 预扣单价表）：")
+        print("\n".join(rows))
+        print(f"[estimate] 合计约 ${round(total, 3)}（已计价 {priced} 镜" +
+              (f"，单价未知 {unknown}" if unknown else "") + "）")
+        print("[estimate] 提示：PT 目前没有余额查询接口，请对照账户余额判断是否充足；")
+        print("[estimate]       若余额不足，提交时会在 402 处停下，已生成镜头保留，充值后续跑只补缺镜。")
+        return 0
+
     results = []
+    quota_hit = False
     for s in shots:
         sid = s["id"]
         out_file = clips_dir / f"{sid}.mp4"
@@ -74,6 +113,12 @@ def main() -> int:
 
         # 1) 提交（内部写 manifest=submitting→submitted，崩溃在中间不重发）
         gr = backend.generate(args.job, s, cfg)
+        if gr.status == QUOTA_FAILED:
+            # 余额不足：立即停止本批，不继续逐镜撞墙。已落盘镜头保留，充值后续跑只补缺的。
+            quota_hit = True
+            print(f"[STOP] {sid} 提交失败：{gr.detail}", file=sys.stderr)
+            results.append({"id": sid, "status": "quota_failed", "detail": gr.detail})
+            break
         if gr.status == STATUS_UNKNOWN:
             print(f"[warn] {sid} 提交状态未知：{gr.detail}（保留现场，不重发，稍后人工确认）", file=sys.stderr)
             results.append({"id": sid, "status": "submit_unknown", "detail": gr.detail})
@@ -102,6 +147,20 @@ def main() -> int:
 
     dump_json(jd / "_generate_results.json", {"results": results})
     ok_n = sum(1 for r in results if r["status"] in ("ok", "skipped"))
+    done_ids = [r["id"] for r in results if r["status"] in ("ok", "skipped")]
+    missing_ids = [s["id"] for s in shots if s["id"] not in done_ids]
+
+    if quota_hit:
+        # 余额不足：绝不写 generate 的 done 标记，否则续跑会被跳过。
+        # 已落盘镜头保留在 clips/，充值后重跑本步只补缺的镜头（已有 clip 自动 skip）。
+        print(f"\n[PAUSED] 余额不足，本批已停止。已完成 {ok_n}/{len(shots)} 镜，素材在 {clips_dir}", file=sys.stderr)
+        print(f"[PAUSED] 未完成镜头：{missing_ids}", file=sys.stderr)
+        print("[PAUSED] 充值后从本步续跑（只补缺镜、不重复扣钱）：", file=sys.stderr)
+        print(f"  python scripts/generate.py --job {args.job}", file=sys.stderr)
+        print("[PAUSED] 现在可先看已有素材的预览片：", file=sys.stderr)
+        print(f"  python scripts/compose.py --job {args.job} --preview", file=sys.stderr)
+        return 3  # 专用退出码：暂停待续跑（非成功、非崩溃）
+
     mark_done(args.job, "generate", f"ok={ok_n}/{len(shots)}", cfg)
     print(f"\n[done] 生成完成 {ok_n}/{len(shots)}，成功/跳过镜头已落盘到 {clips_dir}")
     bad = [r["id"] for r in results if r["status"] not in ("ok", "skipped")]

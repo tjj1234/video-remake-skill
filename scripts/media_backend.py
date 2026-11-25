@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.request
@@ -29,6 +30,7 @@ OK = "OK"
 DOWNLOAD_FAILED = "DOWNLOAD_FAILED"   # 任务成功、没下下来：只重下，禁止重生成
 TASK_FAILED = "TASK_FAILED"           # 明确失败：唯一允许重新生成的分支
 STATUS_UNKNOWN = "STATUS_UNKNOWN"     # 超时/断网/还在跑：保留现场，稍后再查
+QUOTA_FAILED = "QUOTA_FAILED"         # 余额不足/预扣失败：明确失败，停止本批，充值后续跑（不重生成）
 
 
 @dataclass
@@ -37,6 +39,19 @@ class Result:
     path: str | None = None
     task_id: str | None = None
     detail: str = ""
+
+
+def _quota_error(text: str = "") -> bool:
+    """判断是否 PT 预扣费/额度不足错误（402 quota / pre_consume）。
+
+    只看传入文本做判定；调用方负责脱敏，本函数不打印原始响应体。
+    命中条件：出现 quota/pre_consume/insufficient，且伴随 402 或额度语义词。
+    """
+    t = (text or "").lower()
+    return any(k in t for k in (
+        "pre_consume", "quota", "insufficient", "额度不足", "余额不足",
+        "402 payment", "402 pre", "402 client", "402:", "error 402",
+    ))
 
 
 class MediaBackend:
@@ -119,6 +134,11 @@ class KitMediaBackend(MediaBackend):
             pass
         if not tid:
             tid = _tid_from_stderr(cp.stderr or "")
+
+        # 预扣费失败（402 quota）：明确失败，独立状态，主流程据此停止本批、提示续跑。
+        # 必须放在「非 0 且无 ID」的保守分支之前，否则会被误归 STATUS_UNKNOWN 逐镜刷屏。
+        if cp.returncode != 0 and _quota_error((cp.stdout or "") + (cp.stderr or "")):
+            return Result(QUOTA_FAILED, detail="PT 预扣费失败（余额/额度不足，402 quota）")
 
         if cp.returncode != 0 and not tid:
             # 明确失败 vs 未知：非 0 但拿不到任何 ID，按未知保守处理（PT 可能已收下）

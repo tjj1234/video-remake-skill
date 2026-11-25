@@ -111,16 +111,24 @@ cat out/JOB/shots.json
 如解析不全，`shots.json` 会带 `_source` 指向原始 `breakdown.json`，按 `references/prompt-mapping.md` 手工补齐。
 
 ### Step 4 · 批量生成
-**提交前 → 弹「卡片 2 成本预估卡」**（模型清单 + 单价 + 预估总价，视频用 `pt_video.py estimate` 真跑，
-标注"仅估算，以账单为准"），**等用户确认花费**再提交。
+**提交前 → 弹「卡片 2 成本预估卡」**（模型清单 + 单价 + 预估总价，用 `generate.py --estimate` 按 PT 预扣单价表汇总，
+标注"仅估算，以账单为准；PT 无余额查询接口，请对照账户余额"），**等用户确认花费**再提交。
 ```bash
 python scripts/generate.py --job JOB              # 提交 + 下载
 python scripts/generate.py --job JOB --dry-run     # 只列计划，不提交、不花钱
+python scripts/generate.py --job JOB --estimate    # 按单价表汇总本批预估总价 + 提示核对余额（不提交、不花钱）
 python scripts/generate.py --job JOB --backend kit # 选媒体后端（当前 kit；可扩展其它实现）
 ```
 逐镜头只调 `media_backend` 的 `generate()` / `download()` 两个接口（不直接拼 kit CLI）。产物 `out/JOB/clips/shot_001.mp4` …。
 `out/JOB/manifest.json` 每镜记 `task_id / model / status`（原子写）：提交前写 `submitting`、拿到 ID 改 `submitted`、下载成功改 `downloaded`。
-**三态**：下载没下来=只重下不重生成；PT 明确失败=唯一可重生成；状态未知（超时/断网/还在跑）=保留 ID 不重发、稍后再查。崩在提交中途=提交状态未知，挂起待人工确认，绝不重发。
+**四态**：下载没下来=只重下不重生成；PT 明确失败=唯一可重生成；状态未知（超时/断网/还在跑）=保留 ID 不重发、稍后再查；
+**余额不足（QUOTA_FAILED / 402 pre_consume）=立即停止本批**（exit 3），绝不逐镜刷墙。崩在提交中途=提交状态未知，挂起待人工确认，绝不重发。
+
+**余额不足时（部分生成）怎么办**——这是常态，按此处理：
+- 每镜生成完即下载落盘到 `clips/`，前面的镜头已经保留，**不会丢**。
+- 402 停止时**不写 `generate` 的 done 标记**（避免续跑被跳过）；汇总打印「已完成 X/Y、缺哪些镜、续跑命令、预览命令」。
+- 让用户先看已有素材：`python scripts/compose.py --job JOB --preview`（只合成已落盘镜头到 `preview.mp4`，不写 done、不删原片、不覆盖 final）。
+- 用户充值后续跑：`python scripts/generate.py --job JOB`——已有 clip 自动 skip，只补缺的镜头，不重复扣钱。全镜齐后再走正常 Step 5。
 
 ### 可替换后端
 `media_backend.py` 定义 `MediaBackend` 的两个接口 `generate()` / `download()`：
@@ -131,9 +139,11 @@ python scripts/generate.py --job JOB --backend kit # 选媒体后端（当前 ki
 ### Step 5 · 合成
 ```bash
 python scripts/compose.py --job JOB --burn-subs
+python scripts/compose.py --job JOB --preview   # 部分生成时先看已落盘镜头的预览片，不写 done、不覆盖 final
 ```
 按原时间线拼接 + 烧字幕 + 归一化到 config 目标画幅，产物 `out/JOB/final.mp4`。
-**合成完成 → 弹「卡片 4 成片交付卡」**（规格 / 音轨"全自生成" / 实际花费 vs 预估 / 产物清单）。
+`--preview` 只把盘上已有的镜头合成到 `preview.mp4`（缺镜会提示、标注"不完整/时间线非最终版"），**不写 compose 的 done 标记、不删原片**——专为余额不足时先看素材设计。
+**合成完成（非 preview）→ 弹「卡片 4 成片交付卡」**（规格 / 音轨"全自生成" / 实际花费 vs 预估 / 产物清单）。
 
 ### Step 6 · 烧录英文字幕（可选，独立步骤）
 旁白是自生成时，把旁白文案逐句烧成字幕（白字黑描边、底部居中）：
