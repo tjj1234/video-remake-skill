@@ -1,7 +1,18 @@
 # video-remake skill
 
-把一条 YouTube / TikTok 链接，拆解后用 PowerTokens 模型重做成一条全新 9:16 短视频。
+把一条视频链接**或一份明确的分镜生成指令**，用 PowerTokens 模型重做成一条全新 9:16 短视频。
 这是给 dsh 底座 agent 用的编排 skill：串起 rea-video（拆解）+ powertokens-kit 的 pt_video.py（生成）+ yt-dlp + ffmpeg。
+
+**两条入口，一条出口**：
+
+| 入口 | 用户给什么 | 前置步骤 | 花不花 chat token |
+|---|---|---|---|
+| A · 链接 | 视频链接 / 本地视频 | yt-dlp 下载 → rea-video 拆解 → 配方映射 | 开 `--vlm` 会烧 |
+| B · brief | 明确的分镜指令 / 竞品广告 brief | 无（跳过下载与拆解） | 不烧 |
+
+两条都汇入 `shots.json`，之后的 PT 生成 / FFmpeg 合成 / 四张门控卡完全相同。
+brief 入口让「竞品情报 skill 产出 brief → 直接复刻」成为可能，不需要可下载视频链接；
+起草规则见 `references/brief-mode.md`。
 
 ## 装进 dsh
 
@@ -82,6 +93,19 @@ python scripts/compose.py --job demo --burn-subs
 ```
 一键：`python scripts/pipeline.py --job demo --url "..." --vlm`（到镜头表停下），确认后
 `python scripts/pipeline.py --job demo --resume-from generate`。
+
+**brief 入口**（给明确指令，跳过下载/拆解）：自然语言触发「按这个 brief 做一条」时，
+agent 先把分镜写进 `out/demo/brief.json`（格式用 `brief_to_shots.py --template` 看），然后：
+
+```bash
+python scripts/preflight.py --job demo --brief
+python scripts/brief_to_shots.py --job demo --brief out/demo/brief.json
+# 看/改 out/demo/shots.json（镜头表卡，必须确认）
+python scripts/generate.py --job demo
+python scripts/compose.py --job demo --burn-subs
+```
+一键：`python scripts/pipeline.py --job demo --brief out/demo/brief.json`（到镜头表卡停），
+确认后 `python scripts/pipeline.py --job demo --resume-from generate`。`--brief` 与 `--url`/`--local` 互斥。
 
 ## 和"调 kit"的关系
 

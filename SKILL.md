@@ -1,13 +1,23 @@
 ---
 name: video-remake
-description: 把一条 YouTube / TikTok / 短视频链接拆解后，用 PowerTokens 模型重做成一条全新的竖屏 AI 短视频。仅当用户【贴出视频链接】并说 remake / 复刻 / 拆解后重做 / 照这个做一条 / 分析这个视频怎么做的然后重现时才用；也用于本 skill 的依赖安装/卸载管理。纯文生视频、把图片变视频等请求不要用本 skill，交给 powertokens-video。覆盖：yt-dlp 下载 → rea-video 逐镜头拆解 → 配方转生成参数 → PT 批量生成 → FFmpeg 合成。依赖缺失时可通过 install.py 在用户逐类授权后装到 skill 私有目录。
+description: 把一条视频链接或一份明确的分镜生成指令，用 PowerTokens 模型重做成一条全新的竖屏 AI 短视频。仅当用户【贴出视频链接】并说 remake / 复刻 / 拆解后重做 / 照这个做一条 / 分析这个视频怎么做的然后重现，或【给出分镜/brief 指令】并说按这个生成 / 复刻这个 brief / 照指令做一条时才用；也用于本 skill 的依赖安装/卸载管理。纯文生视频、把图片变视频等请求不要用本 skill，交给 powertokens-video。两条入口：链接入口（yt-dlp 下载 → rea-video 逐镜头拆解 → 配方转参数）、brief 入口（明确指令 → 分镜表 → 生成参数），都汇入 shots.json 后走 PT 批量生成 → FFmpeg 合成。依赖缺失时可通过 install.py 在用户逐类授权后装到 skill 私有目录。
 ---
 
 # Video Remake Skill
 
-用户给一条视频链接，产出一条「结构参考、画面全新生成」的 9:16 短视频。
+用户给一条视频链接**或一份明确的分镜生成指令**，产出一条「结构参考、画面全新生成」的 9:16 短视频。
 本 skill 是一个**编排器**：把 rea-video（拆解）和 powertokens-kit 的 `pt_video.py`（生成）当脚本调用，
-用户只需贴链接 + 确认镜头表。
+用户只需贴链接或给 brief + 确认镜头表。
+
+**两条入口，一条出口**（都汇入 `shots.json`，之后的生成链路完全相同）：
+
+| 入口 | 用户给什么 | 前置步骤 | 起点脚本 |
+|---|---|---|---|
+| A · 链接入口 | 视频链接 / 本地视频 | 下载 → 拆解 → 配方映射 | `fetch.py` → `decompose.py` → `recipe_to_prompt.py` |
+| B · brief 入口 | 明确的分镜指令（竞品情报 brief 或手写的分镜表） | 无（跳过下载与拆解） | `brief_to_shots.py` |
+
+**选哪条**：用户贴了链接走 A；用户给的是文字指令 / 竞品广告 brief / 分镜表走 B。都不确定就问一句。
+brief 入口的价值：没有可下载视频、或拆解成本太高时，直接用明确指令生成。
 
 ## 硬边界（先读，别跳过）
 
@@ -55,10 +65,12 @@ description: 把一条 YouTube / TikTok / 短视频链接拆解后，用 PowerTo
 
 | 卡片 | 何时弹 | 门控 |
 |---|---|---|
-| 1 需求确认卡 | Step 2 拆解完成后 | 确认画幅 / VLM / 生成范围 |
-| 3 镜头表卡 | Step 3 人工卡点（本节之内先于估价） | 确认逐镜方案 |
+| 1 需求确认卡 | 链接入口 Step 2 拆解完成后（brief 入口跳过此卡） | 确认画幅 / VLM / 生成范围 |
+| 3 镜头表卡 | Step 3 人工卡点（两条入口都走，本节之内先于估价） | 确认逐镜方案 |
 | 2 成本预估卡 | Step 4 生成提交前 | 确认预估花费 |
 | 4 成片交付卡 | Step 5 合成完成后 | 无（交付收尾） |
+
+brief 入口的镜头表卡**必须由 agent 现场起草分镜、写进 brief 文件后弹卡给用户确认**——脚本只负责转换与校验，不创作内容。起草规则见 `references/brief-mode.md`。
 
 - 卡片要写清「花多少钱、调什么模型、要确认什么」，不能只丢技术日志。
 - 价格只报有据可查的价（视频用 `pt_video.py estimate` 真跑），未公开的标「按实际消费」，不编数字。
@@ -68,10 +80,46 @@ description: 把一条 YouTube / TikTok / 短视频链接拆解后，用 PowerTo
 
 ### Step 0 · 预检
 ```bash
-python scripts/preflight.py --job JOB
+python scripts/preflight.py --job JOB              # 链接入口：全量检测
+python scripts/preflight.py --job JOB --brief      # brief 入口：跳过 yt-dlp / rea-video
 ```
-检测 Python / ffmpeg / yt-dlp / rea-video / `pt_video.py` / PT Key。
-任何一项缺失 → 停下，把 `out/_preflight.json` 里的 `install_hints` 转述给用户，不要硬跑。
+检测 Python / ffmpeg / `pt_video.py` / PT Key；链接入口另检 yt-dlp / rea-video。
+任何一项缺失 → 停下，把 `out/JOB/_preflight.json` 里的 `install_hints` 转述给用户，不要硬跑。
+brief 入口不需要下载和拆解，缺 yt-dlp / rea-video 不阻断。
+
+---
+
+### 入口 B · brief（明确生成指令）—— 仅当用户给的是指令而非链接时走这里
+
+**Step B1 · agent 起草分镜 brief**
+
+按 `references/brief-mode.md` 的规则，把用户的指令（竞品广告 brief / 手写分镜 / 口述需求）
+转成分镜表，写到 `out/JOB/brief.json`（JSON）或 `out/JOB/brief.md`（Markdown 表格）。
+拿不准格式先跑 `python scripts/brief_to_shots.py --job JOB --template` 看模板。
+
+起草规则要点（详见 references/brief-mode.md）：
+- 每镜一句**英文画面 prompt**，可直接喂视频模型；中文短句生成质量差。
+- hook / 字幕 / 花字放 `overlay_texts`，**不写进 prompt**（否则模型会把字画进画面）。
+- 每条 `duration` ≥ 4s（Seedance 最低 4s，2s 被拒）；工具会自动抬起并警告。
+- `do_not_copy` 写赢家/用户明确不要的元素；`source_ref` 挂证据 URL。
+- `route` 默认 `pt_generate`；`code_remake`/`reshoot` 不走 PT，需另行处理。
+
+**Step B2 · 转成生成参数表**
+```bash
+python scripts/brief_to_shots.py --job JOB --brief out/JOB/brief.json
+# 或省略 --brief，默认读 out/JOB/brief.json
+```
+产物：`out/JOB/shots.json`（与链接入口完全同构）+ `out/JOB/ref/packaging/brief.srt`（字幕）。
+脚本会校验 route / duration / 字幕混入 prompt 等问题并自动修正 + 警告；不联网、不花钱、不读原片。
+
+**Step B3 · 直接跳到 Step 3 的人工卡点**（弹镜头表卡，等用户确认）。入口 B **不走 Step 1 下载 / Step 2 拆解 / 卡片 1**。
+
+> brief 入口的 `shots.json` 会带 `_mode: "brief"` 和 `_source` 指回 brief 文件；
+> 时间轴按各镜 duration 累计生成，无需原片。`compose.py --timeline-trim` 可直接用。
+
+---
+
+### 入口 A · 链接（默认）—— 用户贴链接或本地视频时走这里
 
 ### Step 1 · 下载
 ```bash
@@ -102,13 +150,16 @@ python scripts/decompose.py --job JOB --vlm      # 加视觉模型（重压缩�
 - **前提：PT Key 的 chat/token 额度充足。** 额度耗尽时 rea-video 会记 `VLM 部分生效/失败` 并自动回退到纯像素取证（不中断任务）——看到报告里 "VLM 部分生效" 且多数镜头标"待确认①/②"，就是额度问题，去 powertokens.ai 充值 token 额度后重跑即可。
 - `--no-stems` 只跳过声音分离（~67MB 模型），与 VLM 无关，可同时使用省钱。
 
-### Step 3 · 人工卡点（必须）
+### Step 3 · 人工卡点（必须，两条入口都走）
 ```bash
+# 链接入口：
 python scripts/recipe_to_prompt.py --job JOB
+# brief 入口（已在 Step B2 跑过，此处只查看）：
 cat out/JOB/shots.json
 ```
 **弹「卡片 3 镜头表卡」**（逐镜：镜头号 / 时长 / 描述 / route / 模型 / 单镜估价），**等用户确认**再生成。
-如解析不全，`shots.json` 会带 `_source` 指向原始 `breakdown.json`，按 `references/prompt-mapping.md` 手工补齐。
+链接入口如解析不全，`shots.json` 的 `_source` 指向原始 `breakdown.json`，按 `references/prompt-mapping.md` 手工补齐；
+brief 入口的 `_source` 指向 brief 文件，改 brief 后重跑 `brief_to_shots.py`，或直接编辑 `shots.json`。
 
 ### Step 4 · 批量生成
 **提交前 → 弹「卡片 2 成本预估卡」**（模型清单 + 单价 + 预估总价，用 `generate.py --estimate` 按 PT 预扣单价表汇总，
@@ -157,16 +208,22 @@ Windows 下用 subprocess list + cwd 相对路径，规避盘符冒号/反斜杠
 
 ## 一键编排
 ```bash
-python scripts/pipeline.py --job JOB --url "https://..."          # 到 Step 3 停，等确认
-python scripts/pipeline.py --job JOB --resume-from generate        # 确认后继续
-python scripts/pipeline.py --job JOB --url "..." --auto            # 跳过人工卡点（慎用）
+# 链接入口：到 Step 3 停，等确认
+python scripts/pipeline.py --job JOB --url "https://..."
+# brief 入口：agent 先把分镜写进 brief.json，再跑（跳过下载/拆解，到镜头表卡停）
+python scripts/pipeline.py --job JOB --brief out/JOB/brief.json
+# 两条入口确认后都一样继续
+python scripts/pipeline.py --job JOB --resume-from generate
+# 跳过人工卡点（慎用）
+python scripts/pipeline.py --job JOB --brief out/JOB/brief.json --auto
 ```
-每步产物落盘 + `state.json` 记录状态，任何一步失败都能从该步重跑。
-失败时看 `out/JOB/state.json` 的 `detail` 字段定位原因。
+`--brief` 与 `--url`/`--local` 互斥，同时给会报错退出。每步产物落盘 + `state.json` 记录状态，
+任何一步失败都能从该步重跑。失败时看 `out/JOB/state.json` 的 `detail` 字段定位原因。
 
 ## 参考文档（按需加载，别一次全读）
 
 - `references/cards.md`：**四张交互卡的字段 / 时机 / 价格口径 / 门控（执行前先读）**。
-- `references/workflow.md`：五步详细流程、产物清单、断点重跑、失败处理。
-- `references/prompt-mapping.md`：breakdown.json 字段 → 生成参数映射、render_type 分流规则。
+- `references/brief-mode.md`：**brief 入口的分镜起草规则、brief.json  schema、与竞品情报的交接**（走入口 B 前必读）。
+- `references/workflow.md`：两条入口的详细流程、产物清单、断点重跑、失败处理。
+- `references/prompt-mapping.md`：链接入口 breakdown.json 字段 → 生成参数映射、render_type 分流规则。
 - `references/compliance.md`：版权红线、AI 标注、下载即删。

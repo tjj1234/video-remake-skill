@@ -13,6 +13,8 @@ from _common import (SKILL_DIR, dump_json, job_dir, load_config,
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--job", default="preflight")
+    ap.add_argument("--brief", action="store_true",
+                    help="brief 入口：跳过 yt-dlp / rea-video 检查（不下载、不拆解）")
     args = ap.parse_args()
 
     cfg = load_config()
@@ -34,24 +36,27 @@ def main() -> int:
         report["ok"] = False
         report["install_hints"].append("ffmpeg：python scripts/install.py --plan 查看，授权后 --apply ffmpeg 自动装到私有目录")
 
-    # yt-dlp（优先 skill 私有隔离目录）
-    ytd = resolve_tool("yt-dlp")
-    if not ytd:
-        cp2 = run([py, "-m", "yt_dlp", "--version"], capture=True, check=False)
-        ytd = f"{py} -m yt_dlp" if cp2.returncode == 0 else None
-    report["checks"]["yt_dlp"] = {"ok": bool(ytd), "detail": ytd or "未找到"}
-    if not ytd:
-        report["ok"] = False
-        report["install_hints"].append("yt-dlp：python scripts/install.py --plan 查看，授权后 --apply yt_dlp 自动装到私有目录")
+    # yt-dlp / rea-video：仅链接入口需要；brief 入口不下载、不拆解，标 skipped 不计入缺失
+    if args.brief:
+        report["checks"]["yt_dlp"] = {"ok": True, "detail": "brief 入口，无需下载（skipped）"}
+        report["checks"]["rea_video"] = {"ok": True, "detail": "brief 入口，无需拆解（skipped）"}
+    else:
+        ytd = resolve_tool("yt-dlp")
+        if not ytd:
+            cp2 = run([py, "-m", "yt_dlp", "--version"], capture=True, check=False)
+            ytd = f"{py} -m yt_dlp" if cp2.returncode == 0 else None
+        report["checks"]["yt_dlp"] = {"ok": bool(ytd), "detail": ytd or "未找到"}
+        if not ytd:
+            report["ok"] = False
+            report["install_hints"].append("yt-dlp：python scripts/install.py --plan 查看，授权后 --apply yt_dlp 自动装到私有目录")
 
-    # rea-video（优先 skill 私有隔离目录）
-    rea = resolve_tool("rea-video")
-    report["checks"]["rea_video"] = {"ok": bool(rea), "detail": rea or "未找到"}
-    if not rea:
-        report["ok"] = False
-        report["install_hints"].append(
-            "rea-video：python scripts/install.py --plan 查看，授权后 --apply rea_video 自动 clone 到 tools/ 并装进私有 venv"
-        )
+        rea = resolve_tool("rea-video")
+        report["checks"]["rea_video"] = {"ok": bool(rea), "detail": rea or "未找到"}
+        if not rea:
+            report["ok"] = False
+            report["install_hints"].append(
+                "rea-video：python scripts/install.py --plan 查看，授权后 --apply rea_video 自动 clone 到 tools/ 并装进私有 venv"
+            )
 
     # pt_video.py
     pt = resolve_pt_video(cfg)
